@@ -9,7 +9,7 @@ import uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import Iterator, Mapping, Sequence
 
 from bakery_ingredient_recall.coldchain_ban_gate import BanDecision, BanEntry
 
@@ -254,7 +254,12 @@ class RestockLedgerStore:
                 recent_dispatch_ids=tuple(str(r["dispatch_id"]) for r in recent_rows),
             )
 
-    def export_atomic_snapshot(self, output_path: str | Path) -> SnapshotReceipt:
+    def export_atomic_snapshot(
+        self,
+        output_path: str | Path,
+        *,
+        extra_body: Mapping[str, object] | None = None,
+    ) -> SnapshotReceipt:
         target = Path(output_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         exported_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -286,13 +291,15 @@ class RestockLedgerStore:
         latest_rev = ban_history[-1]["revision"] if ban_history else (
             max((int(d["blacklist_revision"]) for d in dispatches), default=0)
         )
-        body = {
+        body: dict[str, object] = {
             "exported_at": exported_at,
             "journal_mode": mode,
             "latest_blacklist_revision": latest_rev,
             "blacklist_history": ban_history,
             "dispatches": dispatches,
         }
+        if extra_body:
+            body.update({str(key): value for key, value in extra_body.items()})
         digest = compute_payload_sha256(body)
         envelope = {
             "schema_version": "bakery-restock-snapshot-v1",

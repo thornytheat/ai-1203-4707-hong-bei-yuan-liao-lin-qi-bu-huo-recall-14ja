@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -11,6 +12,7 @@ from bakery_ingredient_recall.bakery_demand_norm import (
     DemandParseError,
     DimensionMismatchError,
     RawShortageItem,
+    normalize_query_text,
     normalize_shortage_order,
 )
 from bakery_ingredient_recall.basket_cooccur_net import (
@@ -25,6 +27,14 @@ from bakery_ingredient_recall.coldchain_ban_gate import (
     ColdChainBanGate,
     StaleRevisionError,
     load_storage_policies,
+)
+from bakery_ingredient_recall.copurchase_receipt_audit import (
+    AdjudicationConfig,
+    CopurchaseReceiptStore,
+    LineSeedInput,
+    ReceiptEvidenceNetwork,
+    ShiftCutoffAdjudicator,
+    load_receipt_scenario_file,
 )
 from bakery_ingredient_recall.ingredient_bm25 import (
     Bm25Config,
@@ -85,6 +95,17 @@ class BakeryRecallOrchestrator:
         self.ledger = RestockLedgerStore(paths.db_path)
         self._weights_cfg = self._read_json(paths.config_dir / "recall_weights.json")
         self._coldchain_cfg = self._read_json(paths.config_dir / "coldchain_rules.json")
+        co_section = self._weights_cfg.get("cooccur")
+        receipt_max_hops = (
+            int(co_section.get("max_hops", 3))
+            if isinstance(co_section, Mapping) and co_section.get("max_hops")
+            else 3
+        )
+        self.receipt_store = CopurchaseReceiptStore(paths.db_path)
+        self.shift_adjudicator = ShiftCutoffAdjudicator(
+            self.receipt_store,
+            AdjudicationConfig(max_hops=receipt_max_hops),
+        )
         self._cooccur_engine: BasketCooccurEngine | None = None
 
     @staticmethod
@@ -115,7 +136,21 @@ class BakeryRecallOrchestrator:
             entries=entries,
         )
         self._cooccur_engine = None
+        receipt_seed = self.seed_copurchase_receipts(force=force)
+        state["copurchase_receipt_seed"] = receipt_seed
         return state
+
+    def seed_copurchase_receipts(
+        self, *, force: bool = False, path: str | Path | None = None
+    ) -> dict[str, object]:
+        """装载共购小票事件场景（幂等：稳定幂等键，重复装载只产生重放）。"""
+        receipt_path = Path(path) if path else (self.paths.data_dir / "copurchase_receipts.json")
+        if not receipt_path.exists():
+            return {"loaded": False, "reason": "COPURCHASE_RECEIPT_FILE_MISSING", "path": str(receipt_path)}
+        if force:
+            self.receipt_store.reset_governance_tables()
+        summary = load_receipt_scenario_file(self.receipt_store, receipt_path)
+        return {"loaded": True, **summary}
 
     def _ensure_seeded(self) -> None:
         if not self.repo.is_seeded():
@@ -349,12 +384,196 @@ class BakeryRecallOrchestrator:
 
     def export_snapshot(self, output_path: str | Path) -> dict[str, object]:
         self._ensure_seeded()
-        receipt: SnapshotReceipt = self.ledger.export_atomic_snapshot(output_path)
+        audit_bundle = self.receipt_store.audit_bundle()
+        receipt: SnapshotReceipt = self.ledger.export_atomic_snapshot(
+            output_path,
+            extra_body={"copurchase_receipt_audit": audit_bundle},
+        )
         verified, reason = verify_snapshot_file(output_path)
         payload = receipt.to_dict()
         payload["verified"] = verified
         payload["verify_reason"] = reason
+        payload["copurchase_receipts"] = audit_bundle["receipt_count"]
+        payload["copurchase_events"] = audit_bundle["event_count"]
+        payload["shift_adjudications"] = audit_bundle["adjudication_count"]
         return payload
+
+    # ------------------------------------------------------------------
+    # M8：共购小票治理与当班截单裁定
+    # ------------------------------------------------------------------
+
+    def ingest_copurchase_receipt(self, payload: Mapping[str, object]) -> dict[str, object]:
+        self._ensure_seeded()
+        result = self.receipt_store.ingest_original(
+            receipt_id=str(payload.get("receipt_id", "")).strip(),
+            items=payload.get("items", ()),
+            store_id=str(payload.get("store_id", "")),
+            shift_id=str(payload.get("shift_id", "")),
+            idempotency_key=str(
+                payload.get("idempotency_key") or payload.get("request_id") or payload.get("event_id") or ""
+            ),
+            check_status=str(payload.get("check_status", "PENDING")),
+            operator=str(payload.get("operator", "pos_sync")),
+            note=str(payload.get("note", "")),
+            at=payload.get("at") if isinstance(payload.get("at"), str) else None,
+        )
+        return {"ok": True, "event_result": result.to_dict()}
+
+    def correct_copurchase_receipt(self, payload: Mapping[str, object]) -> dict[str, object]:
+        self._ensure_seeded()
+        result = self.receipt_store.correct_receipt(
+            receipt_id=str(payload.get("receipt_id", "")).strip(),
+            items=payload.get("items", ()),
+            correction_id=str(payload.get("correction_id", "")),
+            idempotency_key=str(
+                payload.get("idempotency_key") or payload.get("request_id") or payload.get("event_id") or ""
+            ),
+            check_status=str(payload.get("check_status", "PENDING")),
+            verified_by=str(payload.get("verified_by", "")),
+            operator=str(payload.get("operator", "cashier")),
+            note=str(payload.get("note", "")),
+            at=payload.get("at") if isinstance(payload.get("at"), str) else None,
+        )
+        return {"ok": True, "event_result": result.to_dict()}
+
+    def void_copurchase_receipt(self, payload: Mapping[str, object]) -> dict[str, object]:
+        self._ensure_seeded()
+        result = self.receipt_store.void_receipt(
+            receipt_id=str(payload.get("receipt_id", "")).strip(),
+            reason=str(payload.get("reason") or payload.get("reason_code") or "MANUAL_VOID"),
+            idempotency_key=str(
+                payload.get("idempotency_key") or payload.get("request_id") or payload.get("event_id") or ""
+            ),
+            operator=str(payload.get("operator", "supervisor")),
+            note=str(payload.get("note", "")),
+            at=payload.get("at") if isinstance(payload.get("at"), str) else None,
+            store_id=str(payload.get("store_id", "")),
+            shift_id=str(payload.get("shift_id", "")),
+        )
+        return {"ok": True, "event_result": result.to_dict()}
+
+    def verify_copurchase_receipt(self, payload: Mapping[str, object]) -> dict[str, object]:
+        self._ensure_seeded()
+        version_raw = payload.get("version") or payload.get("checked_version")
+        result = self.receipt_store.verify_receipt(
+            receipt_id=str(payload.get("receipt_id", "")).strip(),
+            version=int(version_raw) if version_raw is not None else None,
+            verifier=str(payload.get("verifier") or payload.get("operator") or "reconciler"),
+            note=str(payload.get("note", "")),
+            idempotency_key=str(
+                payload.get("idempotency_key") or payload.get("request_id") or payload.get("event_id") or ""
+            ),
+            at=payload.get("at") if isinstance(payload.get("at"), str) else None,
+        )
+        return {"ok": True, "event_result": result.to_dict()}
+
+    def get_copurchase_receipt_trace(self, receipt_id: str) -> dict[str, object]:
+        self._ensure_seeded()
+        return {"ok": True, "trace": self.receipt_store.trace(receipt_id)}
+
+    def list_copurchase_receipts(
+        self,
+        *,
+        store_id: str | None = None,
+        shift_id: str | None = None,
+        include_voided: bool = True,
+    ) -> dict[str, object]:
+        self._ensure_seeded()
+        receipts = self.receipt_store.list_receipts(
+            store_id=store_id, shift_id=shift_id, include_voided=include_voided
+        )
+        return {"ok": True, "receipts": [r.to_dict() for r in receipts], "count": len(receipts)}
+
+    def list_shift_adjudications(self, *, limit: int = 20) -> dict[str, object]:
+        self._ensure_seeded()
+        items = self.receipt_store.list_adjudications(limit=limit)
+        return {"ok": True, "adjudications": items, "count": len(items)}
+
+    def get_shift_adjudication(
+        self, *, adjudication_id: str = "", request_key: str = ""
+    ) -> dict[str, object]:
+        self._ensure_seeded()
+        payload = self.receipt_store.find_adjudication(
+            adjudication_id=adjudication_id, request_key=request_key
+        )
+        if payload is None:
+            return {"ok": False, "error_code": "ADJUDICATION_NOT_FOUND", "adjudication": None}
+        return {"ok": True, "adjudication": payload}
+
+    def _resolve_adjudication_lines(
+        self, lines: Sequence[Mapping[str, object]]
+    ) -> tuple[list[LineSeedInput], str]:
+        """把缺口单行项解析为共购裁定种子。
+
+        契约中 ``anchor_sku`` 是门店显式指定的共购引导锚点（SPEC 1.2），
+        因此有锚点/显式 ``seed_skus`` 时以它们为唯一种子，保证裁定链与
+        缺口单分组一一对应；仅当行内没有任何种子时，才用归一化查询做
+        BM25 前两条扩展兜底。
+        """
+        _, bm25_index, _, _, _, _ = self._build_engines()
+        resolved: list[LineSeedInput] = []
+        demand_digest = ""
+        try:
+            demand = normalize_shortage_order("ADJ-RESOLVE", "ADJ-STORE", lines)
+            demand_digest = demand.demand_digest
+            query_by_line = {ln.line_no: ln.normalized_query for ln in demand.lines}
+        except DemandParseError:
+            query_by_line = {}
+
+        for idx, raw in enumerate(lines, start=1):
+            seed_input = LineSeedInput.from_mapping(raw, default_line_no=idx)
+            seeds = list(seed_input.seed_skus)
+            query = query_by_line.get(seed_input.line_no) or seed_input.query_text or str(
+                raw.get("query_text", "")
+            )
+            if not seeds and query:
+                search_res = bm25_index.search(normalize_query_text(query), top_k=3)
+                for hit in search_res.hits[:2]:
+                    if hit.sku_id not in seeds:
+                        seeds.append(hit.sku_id)
+            resolved.append(
+                LineSeedInput(
+                    line_no=seed_input.line_no,
+                    query_text=seed_input.query_text or query,
+                    seed_skus=tuple(seeds),
+                )
+            )
+        return resolved, demand_digest
+
+    def adjudicate_shift(
+        self,
+        *,
+        order_id: str,
+        store_id: str,
+        shift_id: str,
+        lines: Sequence[Mapping[str, object]],
+        cutoff_at: str | None = None,
+        max_hops: int | None = None,
+        top_k: int | None = None,
+        request_key: str = "",
+        adjudication_id: str = "",
+    ) -> dict[str, object]:
+        self._ensure_seeded()
+        line_inputs, demand_digest = self._resolve_adjudication_lines(lines)
+        receipt = self.shift_adjudicator.adjudicate(
+            order_id=order_id,
+            store_id=store_id,
+            shift_id=shift_id,
+            lines=line_inputs,
+            cutoff_at=cutoff_at,
+            max_hops=max_hops,
+            top_k_per_line=top_k,
+            request_key=request_key,
+            adjudication_id=adjudication_id,
+        )
+        return {
+            "ok": True,
+            "order_id": order_id,
+            "store_id": store_id,
+            "shift_id": shift_id,
+            "demand_digest": demand_digest,
+            "shift_adjudication": receipt.to_dict(),
+        }
 
     def run_dirty_diagnostics(self) -> dict[str, object]:
         self._ensure_seeded()
@@ -428,6 +647,96 @@ class BakeryRecallOrchestrator:
             "passed": zero_res.status.value == "EMPTY_CANDIDATES" and len(zero_res.hits) == 0,
             "status": zero_res.status.value,
             "reason": zero_res.empty_reason,
+        }
+
+        # 7. M8 更正超时重试幂等：同一更正键只入账一次、共购来源只计一张小票
+        probe = uuid.uuid4().hex[:10]
+        idem_rid = f"DIRTY-RCP-IDEM-{probe}"
+        self.receipt_store.ingest_original(
+            receipt_id=idem_rid,
+            items=["ING-BUTTER-84A", "ING-FLOUR-T55"],
+            store_id="STORE-DIRTY",
+            shift_id="DIRTY-SHIFT",
+            idempotency_key=f"dirty:idem:orig:{probe}",
+            check_status="VERIFIED",
+            operator="dirty_probe",
+        )
+        corr_kwargs = dict(
+            receipt_id=idem_rid,
+            items=["ING-BUTTER-84A", "ING-YEAST-FRESH"],
+            correction_id=f"DIRTY-CORR-{probe}",
+            idempotency_key=f"dirty:idem:corr:{probe}",
+            operator="dirty_probe",
+            note="dirty-check correction",
+        )
+        first_corr = self.receipt_store.correct_receipt(**corr_kwargs)
+        retry_corr = self.receipt_store.correct_receipt(**corr_kwargs)
+        idem_events = [
+            e for e in self.receipt_store.list_events(idem_rid)
+            if e.event_type == "CORRECTION"
+        ]
+        applied_corrections = [e for e in idem_events if e.outcome == "APPLIED"]
+        idem_receipt = self.receipt_store.get_receipt(idem_rid)
+        idem_network = ReceiptEvidenceNetwork([idem_receipt])  # type: ignore[list-item]
+        idem_edge = idem_network.edge("ING-BUTTER-84A", "ING-YEAST-FRESH")
+        checks["receipt_correction_retry_idempotent"] = {
+            "passed": (
+                first_corr.accepted
+                and not first_corr.replayed
+                and retry_corr.replayed
+                and len(applied_corrections) == 1
+                and idem_receipt is not None
+                and idem_receipt.version == 2
+                and tuple(idem_receipt.items) == ("ING-BUTTER-84A", "ING-YEAST-FRESH")
+                and idem_edge is not None
+                and idem_edge.active_support_count == 1
+                and len(idem_edge.refs) == 1
+            ),
+            "applied_correction_events": len(applied_corrections),
+            "retry_outcome": retry_corr.outcome,
+            "receipt_version": idem_receipt.version if idem_receipt else 0,
+            "edge_active_support": idem_edge.active_support_count if idem_edge else 0,
+        }
+
+        # 8. M8 作废先入账粘性：晚到原始记录被拒且不能恢复共购关联
+        void_rid = f"DIRTY-RCP-VOID-{probe}"
+        self.receipt_store.void_receipt(
+            receipt_id=void_rid,
+            reason="DIRTY_VOID_FIRST",
+            idempotency_key=f"dirty:void:tomb:{probe}",
+            operator="dirty_probe",
+            store_id="STORE-DIRTY",
+            shift_id="DIRTY-SHIFT",
+        )
+        late_original = self.receipt_store.ingest_original(
+            receipt_id=void_rid,
+            items=["ING-CHEESE-CR", "ING-VANILLA-PASTE", "ING-BERRY-FD"],
+            store_id="STORE-DIRTY",
+            shift_id="DIRTY-SHIFT",
+            idempotency_key=f"dirty:void:late-orig:{probe}",
+            operator="dirty_probe",
+            note="late original after void",
+        )
+        void_receipt = self.receipt_store.get_receipt(void_rid)
+        void_network = ReceiptEvidenceNetwork(
+            [r for r in self.receipt_store.list_receipts(store_id="STORE-DIRTY", shift_id="DIRTY-SHIFT")]
+        )
+        sticky_events = self.receipt_store.list_events(void_rid)
+        checks["void_first_blocks_late_original"] = {
+            "passed": (
+                not late_original.accepted
+                and late_original.error_code == "LATE_ORIGINAL_AFTER_VOID"
+                and void_receipt is not None
+                and void_receipt.status == "VOIDED"
+                and void_receipt.version == 0
+                and tuple(void_receipt.items) == ()
+                and void_network.edge("ING-CHEESE-CR", "ING-VANILLA-PASTE") is None
+                and any(e.reject_code == "LATE_ORIGINAL_AFTER_VOID" for e in sticky_events)
+            ),
+            "late_outcome": late_original.outcome,
+            "reject_code": late_original.error_code,
+            "receipt_status": void_receipt.status if void_receipt else "MISSING",
+            "rejected_events_recorded": sum(1 for e in sticky_events if e.outcome == "REJECTED_AFTER_VOID"),
         }
 
         return {

@@ -1,0 +1,233 @@
+{
+  "dataset_version": "copurchase-receipts-2026w48-sh-am",
+  "description": "上海静安店 2026-12-03 早班共购小票治理场景：更正重试幂等、作废先入账+晚到原始、多层关联涉作废小票但另有支撑、待核对依据拦截。",
+  "store_id": "STORE-SH-JINGAN",
+  "shift_id": "20261203-AM",
+  "cutoff_at": "2026-12-03T01:30:00Z",
+  "receipts": [
+    {
+      "receipt_id": "RCP-SH-AM-001",
+      "store_id": "STORE-SH-JINGAN",
+      "shift_id": "20261203-AM",
+      "events": [
+        {
+          "type": "ORIGINAL",
+          "idempotency_key": "orig:RCP-SH-AM-001",
+          "at": "2026-12-03T00:02:11Z",
+          "operator": "pos_sync",
+          "note": "早班可颂原料篮子原始小票",
+          "items": ["ING-BUTTER-84A", "ING-FLOUR-T55", "ING-YEAST-FRESH", "ING-SUGAR-FINE"]
+        },
+        {
+          "type": "VERIFY",
+          "idempotency_key": "verify:RCP-SH-AM-001:v1",
+          "at": "2026-12-03T00:20:05Z",
+          "verifier": "zhou_he",
+          "version": 1,
+          "note": "与POS流水核对一致"
+        },
+        {
+          "type": "CORRECTION",
+          "idempotency_key": "corr:RCP-SH-AM-001:REQ-TIMEOUT-001",
+          "correction_id": "CORR-SH-AM-001",
+          "at": "2026-12-03T00:41:32Z",
+          "operator": "cashier_wu",
+          "note": "前台更正：末行细砂糖扫码错误，实为全脂鲜牛奶 1L",
+          "items": ["ING-BUTTER-84A", "ING-FLOUR-T55", "ING-YEAST-FRESH", "ING-MILK-WHOLE"]
+        },
+        {
+          "type": "CORRECTION",
+          "idempotency_key": "corr:RCP-SH-AM-001:REQ-TIMEOUT-001",
+          "correction_id": "CORR-SH-AM-001",
+          "at": "2026-12-03T00:41:40Z",
+          "operator": "cashier_wu",
+          "note": "前台更正：末行细砂糖扫码错误，实为全脂鲜牛奶 1L",
+          "simulate_retry": true,
+          "retry_reason": "更正请求超时后客户端用同一幂等键原样重试，不得重复计入共购",
+          "items": ["ING-BUTTER-84A", "ING-FLOUR-T55", "ING-YEAST-FRESH", "ING-MILK-WHOLE"]
+        },
+        {
+          "type": "VERIFY",
+          "idempotency_key": "verify:RCP-SH-AM-001:v2",
+          "at": "2026-12-03T00:55:18Z",
+          "verifier": "zhou_he",
+          "version": 2,
+          "note": "更正后清单与更正凭证核对一致，按版本2入账"
+        }
+      ]
+    },
+    {
+      "receipt_id": "RCP-SH-AM-002",
+      "store_id": "STORE-SH-JINGAN",
+      "shift_id": "20261203-AM",
+      "events": [
+        {
+          "type": "VOID",
+          "idempotency_key": "void:RCP-SH-AM-002:REQ-VOID-77",
+          "at": "2026-12-03T00:58:03Z",
+          "operator": "supervisor_chen",
+          "reason": "CUSTOMER_FULL_RETURN",
+          "note": "整单退货作废通知先入账（作废先到）"
+        },
+        {
+          "type": "ORIGINAL",
+          "idempotency_key": "orig-late:RCP-SH-AM-002",
+          "at": "2026-12-03T01:12:40Z",
+          "operator": "pos_sync",
+          "note": "晚到的原始小票补传记录；作废已终态，不得恢复共购关联",
+          "items": ["ING-BUTTER-84A", "ING-BUTTER-84C", "ING-ALMOND-POW", "ING-CHOCO-70"]
+        }
+      ]
+    },
+    {
+      "receipt_id": "RCP-SH-AM-003",
+      "store_id": "STORE-SH-JINGAN",
+      "shift_id": "20261203-AM",
+      "events": [
+        {
+          "type": "ORIGINAL",
+          "idempotency_key": "orig:RCP-SH-AM-003",
+          "at": "2026-12-03T00:10:22Z",
+          "operator": "pos_sync",
+          "note": "两种84%黄油与T55同篮",
+          "items": ["ING-BUTTER-84A", "ING-BUTTER-84C", "ING-FLOUR-T55"]
+        },
+        {
+          "type": "VERIFY",
+          "idempotency_key": "verify:RCP-SH-AM-003:v1",
+          "at": "2026-12-03T00:22:10Z",
+          "verifier": "zhou_he",
+          "version": 1
+        }
+      ]
+    },
+    {
+      "receipt_id": "RCP-SH-AM-004",
+      "store_id": "STORE-SH-JINGAN",
+      "shift_id": "20261203-AM",
+      "events": [
+        {
+          "type": "ORIGINAL",
+          "idempotency_key": "orig:RCP-SH-AM-004",
+          "at": "2026-12-03T00:18:47Z",
+          "operator": "pos_sync",
+          "note": "诺曼底卷油、杏仁粉、黑巧同篮（多层链独立支撑）",
+          "items": ["ING-BUTTER-84C", "ING-ALMOND-POW", "ING-CHOCO-70"]
+        },
+        {
+          "type": "VERIFY",
+          "idempotency_key": "verify:RCP-SH-AM-004:v1",
+          "at": "2026-12-03T00:31:55Z",
+          "verifier": "zhou_he",
+          "version": 1
+        }
+      ]
+    },
+    {
+      "receipt_id": "RCP-SH-AM-005",
+      "store_id": "STORE-SH-JINGAN",
+      "shift_id": "20261203-AM",
+      "events": [
+        {
+          "type": "ORIGINAL",
+          "idempotency_key": "orig:RCP-SH-AM-005",
+          "at": "2026-12-03T01:20:12Z",
+          "operator": "pos_sync",
+          "note": "小票影像模糊，抹茶/草原奶油与T55同篮，待与收银流水核对",
+          "check_status": "PENDING",
+          "items": ["ING-FLOUR-T55", "ING-MATCHA-UJI", "ING-CREAM-36C"]
+        }
+      ]
+    },
+    {
+      "receipt_id": "RCP-SH-AM-006",
+      "store_id": "STORE-SH-JINGAN",
+      "shift_id": "20261203-AM",
+      "events": [
+        {
+          "type": "ORIGINAL",
+          "idempotency_key": "orig:RCP-SH-AM-006",
+          "at": "2026-12-03T01:24:03Z",
+          "operator": "pos_sync",
+          "note": "淡奶油、吉利丁、冻干草莓同篮；依据尚未核清",
+          "check_status": "PENDING",
+          "items": ["ING-CREAM-35A", "ING-GELATIN-200", "ING-BERRY-FD"]
+        }
+      ]
+    },
+    {
+      "receipt_id": "RCP-SH-AM-007",
+      "store_id": "STORE-SH-JINGAN",
+      "shift_id": "20261203-AM",
+      "events": [
+        {
+          "type": "ORIGINAL",
+          "idempotency_key": "orig:RCP-SH-AM-007",
+          "at": "2026-12-03T00:26:39Z",
+          "operator": "pos_sync",
+          "note": "淡奶油与吉利丁同篮，已核对",
+          "items": ["ING-CREAM-35A", "ING-GELATIN-200"]
+        },
+        {
+          "type": "VERIFY",
+          "idempotency_key": "verify:RCP-SH-AM-007:v1",
+          "at": "2026-12-03T00:38:21Z",
+          "verifier": "zhou_he",
+          "version": 1
+        }
+      ]
+    },
+    {
+      "receipt_id": "RCP-SH-AM-008",
+      "store_id": "STORE-SH-JINGAN",
+      "shift_id": "20261203-AM",
+      "events": [
+        {
+          "type": "ORIGINAL",
+          "idempotency_key": "orig:RCP-SH-AM-008",
+          "at": "2026-12-03T00:15:02Z",
+          "operator": "pos_sync",
+          "note": "卷油与杏仁粉同篮（后因重复小票作废）",
+          "items": ["ING-BUTTER-84C", "ING-ALMOND-POW"]
+        },
+        {
+          "type": "VERIFY",
+          "idempotency_key": "verify:RCP-SH-AM-008:v1",
+          "at": "2026-12-03T00:29:44Z",
+          "verifier": "zhou_he",
+          "version": 1
+        },
+        {
+          "type": "VOID",
+          "idempotency_key": "void:RCP-SH-AM-008:REQ-DUP-08",
+          "at": "2026-12-03T01:10:56Z",
+          "operator": "supervisor_chen",
+          "reason": "DUPLICATE_RECEIPT",
+          "note": "与 RCP-SH-AM-004 部分重复，整票作废；该层关联仍有 004 独立支撑"
+        }
+      ]
+    },
+    {
+      "receipt_id": "RCP-SH-AM-009",
+      "store_id": "STORE-SH-JINGAN",
+      "shift_id": "20261203-AM",
+      "events": [
+        {
+          "type": "ORIGINAL",
+          "idempotency_key": "orig:RCP-SH-AM-009",
+          "at": "2026-12-03T00:33:12Z",
+          "operator": "pos_sync",
+          "note": "淡奶油、细砂糖、香草酱同篮",
+          "items": ["ING-CREAM-35A", "ING-SUGAR-FINE", "ING-VANILLA-PASTE"]
+        },
+        {
+          "type": "VERIFY",
+          "idempotency_key": "verify:RCP-SH-AM-009:v1",
+          "at": "2026-12-03T00:47:09Z",
+          "verifier": "zhou_he",
+          "version": 1
+        }
+      ]
+    }
+  ]
+}
